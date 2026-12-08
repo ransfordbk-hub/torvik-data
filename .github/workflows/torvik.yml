@@ -1,0 +1,77 @@
+name: Torvik daily
+on:
+  schedule:
+    - cron: '30 13 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Get Torvik ratings
+        env:
+          CBD_USER: ${{ secrets.CBD_USER }}
+          CBD_EMAIL: ${{ secrets.CBD_EMAIL }}
+          CBD_PW: ${{ secrets.CBD_PW }}
+        run: |
+          pip install -q requests pandas pyarrow
+          python - <<'PY'
+          import io, os, sys, requests, pandas as pd
+          YEAR = 2027
+          URL = f"https://barttorvik.com/trank.php?year={YEAR}&revquad=0&quad=5&venue=All&type=All&top=0&csv=1"
+          # 1) Torvik directly (works only if it lets GitHub through)
+          try:
+              r = requests.get(URL, headers={"User-Agent": "CBB-DATA"}, timeout=30)
+              if r.status_code == 200 and not r.text.lstrip().startswith("<") and r.text.count("\n") > 300:
+                  open("torvik.csv", "w").write(r.text); print("Saved from barttorvik.com"); sys.exit(0)
+              print("barttorvik.com said", r.status_code)
+          except Exception as e:
+              print("barttorvik.com error", e)
+          # 2) cbbdata (free account; its server collects Torvik's data)
+          B = "https://www.cbbdata.com/api"
+          u, pw, em = os.environ["CBD_USER"], os.environ["CBD_PW"], os.environ.get("CBD_EMAIL", "")
+          def login():
+              r = requests.post(B + "/auth/login", json={"username": u, "password": pw}, timeout=30)
+              if r.status_code != 200: return None
+              j = r.json()
+              return j[0] if isinstance(j, list) else (j.get("api_key") or next(iter(j.values())))
+          key = login()
+          if not key and em:
+              rr = requests.post(B + "/auth/register", json={"username": u, "email": em, "password": pw, "confirm_password": pw}, timeout=30)
+              print("register:", rr.status_code, rr.text[:200])
+              key = login()
+          if not key: sys.exit("cbbdata login failed: check the CBD_USER / CBD_PW / CBD_EMAIL secrets")
+          r = requests.get(B + "/torvik/ratings", params={"year": YEAR, "key": key}, timeout=60)
+          print("ratings:", r.status_code, len(r.content), "bytes")
+          if r.status_code != 200: sys.exit(r.text[:300])
+          try: df = pd.read_parquet(io.BytesIO(r.content))
+          except Exception: df = pd.read_json(io.BytesIO(r.content))
+          print("columns:", list(df.columns)); print(df.head(3).to_string())
+          if "year" in df.columns: df = df[df["year"] == df["year"].max()]
+          if "date" in df.columns: df = df.sort_values("date").groupby("team").tail(1)
+          def col(*names):
+              for n in names:
+                  if n in df.columns: return df[n]
+              return pd.Series([""] * len(df), index=df.index)
+          out = pd.DataFrame({i: [""] * len(df) for i in range(37)}, index=df.index)
+          out[0] = col("team"); out[1] = col("adj_o", "adjoe"); out[2] = col("adj_d", "adjde"); out[3] = col("barthag")
+          out[7] = col("efg", "efg_o"); out[8] = col("def_efg", "efg_d"); out[9] = col("ftr"); out[10] = col("def_ftr")
+          out[11] = col("tov_rate", "to_rate"); out[12] = col("def_tov_rate"); out[13] = col("oreb_rate"); out[14] = col("dreb_rate")
+          out[16] = col("two_pt_pct"); out[17] = col("def_two_pt_pct"); out[18] = col("three_pt_pct"); out[19] = col("def_three_pt_pct")
+          out[24] = col("three_fg_rate"); out[25] = col("def_three_fg_rate"); out[26] = col("adj_t", "adj_tempo", "tempo"); out[34] = col("wab")
+          out = out[pd.to_numeric(out[1], errors="coerce").notna()]
+          if len(out) < 300: sys.exit(f"only {len(out)} teams from cbbdata")
+          out.to_csv("torvik.csv", header=False, index=False); print("Saved", len(out), "teams from cbbdata")
+          PY
+      - name: Save
+        run: |
+          git config user.name "torvik-bot"
+          git config user.email "torvik-bot@users.noreply.github.com"
+          git add torvik.csv
+          git commit -m "Torvik $(date -u +%F)" || echo "No change"
+          git push
