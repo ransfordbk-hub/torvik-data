@@ -46,11 +46,27 @@ jobs:
               print("register:", rr.status_code, rr.text[:200])
               key = login()
           if not key: sys.exit("cbbdata login failed: check the CBD_USER / CBD_PW / CBD_EMAIL secrets")
-          r = requests.get(B + "/torvik/ratings", params={"year": YEAR, "key": key}, timeout=60)
-          print("ratings:", r.status_code, len(r.content), "bytes")
-          if r.status_code != 200: sys.exit(r.text[:300])
-          try: df = pd.read_parquet(io.BytesIO(r.content))
-          except Exception: df = pd.read_json(io.BytesIO(r.content))
+          def get(path, params):
+              r = requests.get(B + path, params=dict(params, key=key), timeout=90)
+              print(path, params, "->", r.status_code, len(r.content), "bytes")
+              if r.status_code != 200 or len(r.content) < 50: return None
+              try: d = pd.read_parquet(io.BytesIO(r.content))
+              except Exception:
+                  try: d = pd.read_json(io.BytesIO(r.content))
+                  except Exception: return None
+              if "year" in d.columns and len(d): print("   years in it:", sorted(d["year"].dropna().unique())[-3:])
+              if "date" in d.columns and len(d): print("   latest date:", d["date"].max())
+              print("   rows:", len(d))
+              return d if len(d) >= 300 else None
+          df = None
+          for path, params in [("/torvik/ratings/archive", {"year": YEAR}), ("/torvik/ratings", {"year": YEAR}), ("/torvik/ratings", {}), ("/torvik/ratings/archive", {})]:
+              df = get(path, params)
+              if df is not None:
+                  if "year" in df.columns:
+                      ymax = df["year"].max(); print("   using year", ymax)
+                      if ymax < YEAR: print("   WARNING: cbbdata has no", YEAR, "season yet"); df = None; continue
+                  break
+          if df is None: sys.exit("cbbdata has no current-season Torvik ratings yet")
           print("columns:", list(df.columns)); print(df.head(3).to_string())
           if "year" in df.columns: df = df[df["year"] == df["year"].max()]
           if "date" in df.columns: df = df.sort_values("date").groupby("team").tail(1)
